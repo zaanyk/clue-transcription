@@ -6,13 +6,23 @@ import tempfile
 import time
 
 import requests
-from faster_whisper import WhisperModel
+from faster_whisper import BatchedInferencePipeline, WhisperModel
 
 DEFAULT_MODEL_NAME = os.getenv("WHISPER_MODEL", "large-v3-turbo")
 DEVICE = os.getenv("WHISPER_DEVICE", "cuda")
 DEFAULT_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "float16")
 CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "4"))
 DEFAULT_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "1"))
+# Pieces of the recording transcribed at once; 1 = one after another, as before.
+BATCH_SIZE = int(os.getenv("WHISPER_BATCH_SIZE", "16"))
+# Models baked into the image live here as <dir>/<model name>
+MODELS_DIR = os.getenv("WHISPER_MODELS_DIR", "/models")
+
+# A silence this long starts a new line even in the middle of a sentence.
+LINE_PAUSE_SEC = 1.5
+SENTENCE_END = (".", "?", "!", "…")
+# Same threshold Whisper itself uses to spot text stuck in a loop.
+MAX_COMPRESSION_RATIO = 2.4
 
 # Telephony convention: left/ch0 = agent (manager), right/ch1 = customer (client)
 DEFAULT_MANAGER_CHANNEL = int(os.getenv("MANAGER_AUDIO_CHANNEL", "0"))
@@ -33,13 +43,15 @@ def get_model(model_name: str = None, compute_type: str = None):
     key = f"{name}|{DEVICE}|{ctype}"
     if key not in _models:
         print(f"Loading Whisper model={name} device={DEVICE} compute={ctype}")
+        started = time.time()
+        baked = os.path.join(MODELS_DIR, name)
         _models[key] = WhisperModel(
-            name,
+            baked if os.path.isdir(baked) else name,
             device=DEVICE,
             compute_type=ctype,
             cpu_threads=CPU_THREADS,
         )
-        print(f"Whisper model ready: {name}")
+        print(f"Whisper model ready: {name} in {time.time() - started:.1f}s")
     return _models[key], name
 
 
@@ -101,6 +113,48 @@ def _extract_mono_channel(src_path: str, channel_index: int, dest_path: str) -> 
     )
 
 
+def _words_to_lines(words) -> list:
+    """One line per sentence, so that two speakers rarely share a line."""
+    lines = []
+    line = []
+    for word in words:
+        if line and (
+            line[-1].word.strip().rstrip("\"'»”)").endswith(SENTENCE_END)
+            or word.start - line[-1].end > LINE_PAUSE_SEC
+        ):
+            lines.append(line)
+            line = []
+        line.append(word)
+    if line:
+        lines.append(line)
+    return [
+        {
+            "text": "".join(w.word for w in line).strip(),
+            "start": float(line[0].start),
+            "end": float(line[-1].end),
+        }
+        for line in lines
+    ]
+
+
+def _transcribe_batched(whisper, audio_path: str, **options):
+    """Several times faster on a GPU; None when the result cannot be trusted."""
+    segments_iter, info = BatchedInferencePipeline(model=whisper).transcribe(
+        audio_path,
+        batch_size=BATCH_SIZE,
+        without_timestamps=False,
+        word_timestamps=True,
+        **options,
+    )
+    segments = list(segments_iter)
+    # Unlike the sequential pass, this one never retries a piece that got stuck repeating itself.
+    if any(s.compression_ratio > MAX_COMPRESSION_RATIO for s in segments):
+        print("Batched pass repeats itself, transcribing sequentially")
+        return None
+    lines = _words_to_lines(w for s in segments for w in s.words or [])
+    return [line for line in lines if line["text"]], info
+
+
 def _transcribe_file(
     audio_path: str,
     language: str,
@@ -111,15 +165,25 @@ def _transcribe_file(
     compute_type: str = None,
 ):
     whisper, resolved_model = get_model(model_name, compute_type)
-    segments_iter, info = whisper.transcribe(
-        audio_path,
-        language=None if language in ("auto", "") else language,
-        task=task,
-        beam_size=beam_size,
-        vad_filter=vad_filter,
-        vad_parameters=DEFAULT_VAD_PARAMETERS if vad_filter else None,
-        condition_on_previous_text=False,
-    )
+    options = {
+        "language": None if language in ("auto", "") else language,
+        "task": task,
+        "beam_size": beam_size,
+        "vad_filter": vad_filter,
+        "vad_parameters": DEFAULT_VAD_PARAMETERS if vad_filter else None,
+        "condition_on_previous_text": False,
+    }
+
+    # Batching cuts the recording at pauses, so it needs voice detection.
+    if BATCH_SIZE > 1 and vad_filter:
+        try:
+            batched = _transcribe_batched(whisper, audio_path, **options)
+            if batched:
+                return (*batched, resolved_model)
+        except Exception as exc:
+            print(f"Batched pass failed, transcribing sequentially: {exc}")
+
+    segments_iter, info = whisper.transcribe(audio_path, **options)
 
     segments = []
     for seg in segments_iter:
@@ -178,6 +242,17 @@ def transcribe_job(job_input):
     resolved_model = model_name
     try:
         audio_bytes = _load_audio_bytes(job_input)
+        downloaded = time.time()
+        get_model(model_name, compute_type)
+        model_ready = time.time()
+
+        def timings():
+            return {
+                "download": round(downloaded - started, 3),
+                "model": round(model_ready - downloaded, 3),
+                "transcribe": round(time.time() - model_ready, 3),
+            }
+
         if not audio_bytes:
             raise ValueError("Empty audio payload")
 
@@ -247,6 +322,7 @@ def transcribe_job(job_input):
                 "model": resolved_model,
                 "beam_size": beam_size,
                 "duration_sec": round(time.time() - started, 3),
+                "timings": timings(),
             }
 
         # Mono: single Whisper pass (no channel-based speaker split)
@@ -284,6 +360,7 @@ def transcribe_job(job_input):
             "model": resolved_model,
             "beam_size": beam_size,
             "duration_sec": round(time.time() - started, 3),
+            "timings": timings(),
         }
     except Exception as exc:
         return {"error": str(exc)}
